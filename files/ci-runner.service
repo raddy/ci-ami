@@ -9,6 +9,10 @@ ExecStart=/usr/local/sbin/ci-runner-boot
 # Success, failure, or a job that killed the runner: the instance ends with the unit.
 ExecStopPost=/usr/bin/systemctl poweroff --no-block
 Restart=no
+# A compiler the kernel kills for memory must fail its step with "Killed" in the job log. The default
+# (stop the unit) would power the instance off and show only a lost runner.
+OOMPolicy=continue
+LimitNOFILE=65536
 StandardOutput=journal+console
 StandardError=journal+console
 
