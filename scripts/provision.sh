@@ -13,9 +13,15 @@ RUNNER_SHA256=baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40
 RUST_TOOLCHAIN=stable # ci.yml uses dtolnay/rust-toolchain@stable; that step updates this at job time if stale
 
 FILES=/tmp/ci-ami-files
+APT=(apt-get -y -q -o DPkg::Lock::Timeout=300)
+# Packer starts this as root in /home/ubuntu with root's HOME; the job's user can use neither.
+cd /
+as_runner() { runuser -u runner -- env HOME=/home/runner PATH=/home/runner/.cargo/bin:/usr/sbin:/usr/bin:/sbin:/bin "$@"; }
 
-apt-get update -q
-apt-get install -y -q --no-install-recommends \
+# First boot is still running its own package work; let it finish, and wait for the lock after that.
+cloud-init status --wait >/dev/null || true
+"${APT[@]}" update
+"${APT[@]}" install --no-install-recommends \
   build-essential gcc-13 g++-13 cmake ninja-build mold pkg-config \
   libzstd-dev zlib1g-dev libssl-dev libwayland-dev libxkbcommon-dev libasound2-dev libudev-dev libfontconfig1-dev \
   git curl ca-certificates jq zstd unzip xz-utils ripgrep python3 python3-yaml \
@@ -30,7 +36,7 @@ visudo -cf /etc/sudoers.d/ci-runner
 curl -fsSL https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init -o /tmp/rustup-init
 RUSTUP_INIT_SHA256=$(sha256sum /tmp/rustup-init | cut -d' ' -f1)
 chmod 0755 /tmp/rustup-init
-runuser -u runner -- /tmp/rustup-init -y --no-modify-path --profile minimal \
+as_runner /tmp/rustup-init -y --no-modify-path --profile minimal \
   --default-toolchain "$RUST_TOOLCHAIN" --component rustfmt --component clippy
 rm -f /tmp/rustup-init
 
@@ -39,7 +45,7 @@ curl -fsSL "https://github.com/actions/runner/releases/download/v${RUNNER_VERSIO
   -o /tmp/actions-runner.tar.gz
 echo "${RUNNER_SHA256}  /tmp/actions-runner.tar.gz" | sha256sum -c -
 install -d -o runner -g runner /opt/actions-runner
-runuser -u runner -- tar -xzf /tmp/actions-runner.tar.gz -C /opt/actions-runner
+as_runner tar -xzf /tmp/actions-runner.tar.gz -C /opt/actions-runner
 rm -f /tmp/actions-runner.tar.gz
 /opt/actions-runner/bin/installdependencies.sh
 
@@ -48,6 +54,10 @@ install -m 0755 -o root -g root "$FILES/ci-runner-boot" /usr/local/sbin/ci-runne
 install -m 0644 -o root -g root "$FILES/ci-runner.service" "$FILES/ci-runner-deadline.service" \
   "$FILES/ci-runner-deadline.timer" /etc/systemd/system/
 install -m 0644 -o root -g root "$FILES/60-ci-runner.conf" /etc/sysctl.d/60-ci-runner.conf
+# cloud-init would run user data that looks like a script or a cloud-config as root, before and regardless of
+# ci-runner-boot's check. User data here is only ever read by ci-runner-boot. cloud-init itself stays: it
+# grows the root filesystem to the launch template's volume size.
+install -m 0644 -o root -g root "$FILES/99-ci-runner.cfg" /etc/cloud/cloud.cfg.d/99-ci-runner.cfg
 systemctl daemon-reload
 # Enabled, not started: they act on the next boot, which is a runner's, not this build instance's.
 systemctl enable ci-runner.service ci-runner-deadline.timer
@@ -57,13 +67,12 @@ sysctl --system >/dev/null
 # No sshd on later boots (Packer's own session is already open, and it removes its key afterwards).
 systemctl disable ssh.service ssh.socket 2>/dev/null || true
 systemctl disable --now unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true
-apt-get purge -y -q unattended-upgrades snapd
-apt-get autoremove -y -q
+"${APT[@]}" purge unattended-upgrades snapd
+"${APT[@]}" autoremove
 apt-get clean
 rm -rf "$FILES"
 
 # --- prove the image can do the job before it is an image -------------------------------------------------------
-as_runner() { runuser -u runner -- env HOME=/home/runner PATH=/home/runner/.cargo/bin:/usr/sbin:/usr/bin:/sbin:/bin "$@"; }
 SMOKE=$(as_runner mktemp -d)
 cat > "$SMOKE/main.cpp" <<'EOF'
 #include <format>
@@ -84,6 +93,14 @@ test "$(cat /proc/sys/vm/mmap_rnd_bits)" = 28
 as_runner sudo -n /usr/sbin/sysctl -w vm.mmap_rnd_bits=28 >/dev/null
 if as_runner sudo -n true 2>/dev/null; then echo "runner has general sudo" >&2; exit 1; fi
 as_runner /opt/actions-runner/config.sh --version
+# The boot path's own pieces: the units parse, and the rule that closes the metadata service to the job's
+# user can be installed on this kernel (an image where it cannot would boot runners that power straight off).
+systemd-analyze verify /etc/systemd/system/ci-runner.service /etc/systemd/system/ci-runner-deadline.timer
+iptables -I OUTPUT -d 169.254.169.254 -m owner --uid-owner runner -j REJECT
+if as_runner curl -s -m 3 -o /dev/null http://169.254.169.254/latest/meta-data/; then
+  echo "the job's user can still reach the metadata service" >&2; exit 1
+fi
+iptables -D OUTPUT -d 169.254.169.254 -m owner --uid-owner runner -j REJECT
 rm -rf "$SMOKE"
 
 cat > /etc/ci-ami.json <<EOF

@@ -32,6 +32,16 @@ locals {
   instance_type = "c7i.2xlarge" # the Rust toolchain install and the smoke build want cores
   ami_name      = "${local.image_family}-${var.version}"
   ubuntu_owner  = "099720109477"
+
+  # On the image and on its snapshot: the launch role's policy checks image_family on both.
+  image_tags = {
+    Name          = local.ami_name
+    image_family  = local.image_family
+    image_os      = "ubuntu-24.04"
+    image_version = var.version
+    managed_by    = "packer"
+    repo          = "ci-ami"
+  }
 }
 
 source "amazon-ebs" "runner" {
@@ -43,6 +53,9 @@ source "amazon-ebs" "runner" {
   # The image keeps no login: Packer's temporary key is removed, and provision.sh disables sshd for
   # every later boot. A runner is reached by nobody; its log is the job log.
   ssh_clear_authorized_keys = true
+
+  # The build instance takes SSH from this machine's address only, not from the internet.
+  temporary_security_group_source_public_ip = true
 
   ami_name        = local.ami_name
   ami_description = "Sorcery CI runner (magus2 .github/workflows/ci.yml heavy jobs): ${var.version}"
@@ -72,16 +85,11 @@ source "amazon-ebs" "runner" {
     http_put_response_hop_limit = 1
   }
 
-  tags = {
-    Name          = local.ami_name
-    image_family  = local.image_family
-    image_os      = "ubuntu-24.04"
-    image_version = var.version
-    managed_by    = "packer"
-    repo          = "ci-ami"
-    source_ami    = "{{ .SourceAMI }}"
-    source_name   = "{{ .SourceAMIName }}"
-  }
+  tags = merge(local.image_tags, {
+    source_ami  = "{{ .SourceAMI }}"
+    source_name = "{{ .SourceAMIName }}"
+  })
+  snapshot_tags = local.image_tags
 
   run_tags = {
     Name       = "packer-${local.ami_name}"
@@ -92,6 +100,11 @@ source "amazon-ebs" "runner" {
 
 build {
   sources = ["source.amazon-ebs.runner"]
+
+  # A directory upload needs its destination to exist.
+  provisioner "shell" {
+    inline = ["mkdir -p /tmp/ci-ami-files"]
+  }
 
   provisioner "file" {
     source      = "files/"

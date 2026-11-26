@@ -19,7 +19,7 @@ version, source AMI and what it baked.
 ## What an instance does
 
 1. `ci-runner.service` runs `ci-runner-boot` as root. It reads the instance's user data, which is one line: the
-   just-in-time runner config GitHub issued for this instance. Anything that is not base64 stops the boot.
+   just-in-time runner config GitHub issued for this instance. Anything that is not base64 stops the boot, and cloud-init is told to ignore user data, so nothing in it is ever executed.
 2. It blocks the metadata service for the job's user, then starts the runner as `runner` with a clean
    environment. The runner takes exactly one job; GitHub removes its registration afterwards.
 3. When the runner exits, for any reason, the unit powers the instance off. The launch template makes power-off
