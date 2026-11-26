@@ -1,0 +1,16 @@
+[Unit]
+Description=Run one GitHub Actions job, then power off
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/usr/local/sbin/ci-runner-boot
+# Success, failure, or a job that killed the runner: the instance ends with the unit.
+ExecStopPost=/usr/bin/systemctl poweroff --no-block
+Restart=no
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

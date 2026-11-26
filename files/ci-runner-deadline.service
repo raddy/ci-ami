@@ -1,0 +1,6 @@
+[Unit]
+Description=Power off a CI runner that outlived its limit
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl poweroff --no-block

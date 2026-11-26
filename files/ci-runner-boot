@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# One boot, one job. Runs as root from ci-runner.service; when it exits, for any reason, the unit powers the
+# instance off, and the launch template's shutdown behaviour makes that a termination.
+#
+# The instance's user data is one line: the just-in-time runner config GitHub issued for this instance
+# (magus2 scripts/ci/cloud_runner.py). It registers a runner that takes exactly one job and is then removed by
+# GitHub. Nothing else is read from outside, and the instance has no IAM role.
+set -euo pipefail
+
+IMDS=http://169.254.169.254
+RUNNER_HOME=/opt/actions-runner
+
+token=$(curl -fsS --retry 5 --retry-all-errors -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' "$IMDS/latest/api/token")
+jitconfig=$(curl -fsS --retry 5 --retry-all-errors -H "X-aws-ec2-metadata-token: $token" "$IMDS/latest/user-data")
+unset token
+
+# The config is base64 and nothing else; anything different is not ours to run.
+if [[ ! "$jitconfig" =~ ^[A-Za-z0-9+/=]{64,}$ ]]; then
+  echo "ci-runner-boot: user data is not a just-in-time runner config; powering off" >&2
+  exit 1
+fi
+
+# From here the job's user cannot read the metadata service: it holds nothing but that config, and the job has
+# no use for it. Root keeps access. A failure to install the rule stops the boot.
+iptables -I OUTPUT -d 169.254.169.254 -m owner --uid-owner runner -j REJECT
+
+# Jobs have run for a long time before now only if something is wrong: the deadline timer is the second stop.
+exec runuser -u runner -- env -i \
+  HOME=/home/runner USER=runner LOGNAME=runner LANG=C.UTF-8 \
+  PATH=/home/runner/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  ACTIONS_RUNNER_INPUT_JITCONFIG="$jitconfig" \
+  "$RUNNER_HOME/run.sh"

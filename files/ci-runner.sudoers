@@ -1,0 +1,3 @@
+# The job's user has no sudo, except the one command magus2's ASan job runs (the value is already set at
+# boot, so it changes nothing; the rule keeps the workflow step identical on every runner).
+runner ALL=(root) NOPASSWD: /usr/sbin/sysctl -w vm.mmap_rnd_bits=28
