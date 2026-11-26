@@ -2,7 +2,7 @@
 Description=Hard lifetime limit of a CI runner instance
 
 [Timer]
-# The longest job in magus2's ci.yml may run 90 minutes. A runner still up after this is stuck or was never
+# The longest job in magus2's ci.yml may run 120 minutes. A runner still up after this is stuck or was never
 # given a job; the job's user has no sudo, so nothing in a job can stop this timer.
 OnBootSec=150min
 AccuracySec=1min

@@ -5,6 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=exec
+WorkingDirectory=/opt/actions-runner
 ExecStart=/usr/local/sbin/ci-runner-boot
 # Success, failure, or a job that killed the runner: the instance ends with the unit.
 ExecStopPost=/usr/bin/systemctl poweroff --no-block
