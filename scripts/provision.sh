@@ -1,22 +1,24 @@
 #!/usr/bin/env bash
-# Everything a magus2 CI job needs, baked: a runner installs nothing at boot, has no cache and no IAM role, and
-# lives for one job. What is here is what magus2's .github/workflows/ci.yml used to install per job or took
-# from the hosted image: the C++ toolchain, the Rust toolchain, the GitHub Actions runner, and two kernel
-# settings its tests need.
+# Everything a magus2 CI job needs, baked: a runner installs nothing at boot, uses sccache against the
+# single-bucket regional S3 cache role, and lives for one job. What is here is what magus2's
+# .github/workflows/ci.yml needs: the C++ toolchain, Rust toolchain, sccache, GitHub Actions runner, and two
+# kernel settings its tests need.
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
 # https://github.com/actions/runner/releases - GitHub stops sending jobs to a runner 63 days after a newer
-# release, so bump both lines and rebuild at least every other month (README, "Upkeep").
+# release, so run `make bump`, commit, and `make build && make prune` before expiry (README, "Upkeep").
 RUNNER_VERSION=2.338.2
 RUNNER_SHA256=baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40
+SCCACHE_VERSION=0.20.1
+SCCACHE_SHA256=c9f6c5a3ae84d9da0956b28c357a365827bda33f3383647fc0b67484c74a5ea9
 RUST_TOOLCHAIN=stable # ci.yml uses dtolnay/rust-toolchain@stable; that step updates this at job time if stale
 
 FILES=/tmp/ci-ami-files
 APT=(apt-get -y -q -o DPkg::Lock::Timeout=300)
 # Packer starts this as root in /home/ubuntu with root's HOME; the job's user can use neither.
 cd /
-as_runner() { runuser -u runner -- env HOME=/home/runner PATH=/home/runner/.cargo/bin:/usr/sbin:/usr/bin:/sbin:/bin "$@"; }
+as_runner() { runuser -u runner -- env HOME=/home/runner PATH=/home/runner/.cargo/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$@"; }
 
 # First boot is still running its own package work; let it finish, and wait for the lock after that.
 cloud-init status --wait >/dev/null || true
@@ -25,7 +27,7 @@ cloud-init status --wait >/dev/null || true
   build-essential gcc-13 g++-13 cmake ninja-build mold pkg-config \
   libzstd-dev zlib1g-dev libssl-dev libwayland-dev libxkbcommon-dev libasound2-dev libudev-dev libfontconfig1-dev \
   git curl ca-certificates jq zstd unzip xz-utils ripgrep python3 python3-yaml \
-  iproute2 util-linux iptables sudo
+  iproute2 util-linux sudo
 
 # --- the job's user: no sudo beyond the one sysctl, no login ---------------------------------------------------
 useradd --create-home --shell /bin/bash runner
@@ -39,6 +41,16 @@ chmod 0755 /tmp/rustup-init
 as_runner /tmp/rustup-init -y --no-modify-path --profile minimal \
   --default-toolchain "$RUST_TOOLCHAIN" --component rustfmt --component clippy
 rm -f /tmp/rustup-init
+
+# --- sccache --------------------------------------------------------------------------------------------------
+curl -fsSL "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/sccache-v${SCCACHE_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+  -o /tmp/sccache.tar.gz
+echo "${SCCACHE_SHA256}  /tmp/sccache.tar.gz" | sha256sum -c -
+mkdir -p /tmp/sccache-unpack
+tar -xzf /tmp/sccache.tar.gz --strip-components=1 -C /tmp/sccache-unpack \
+  "sccache-v${SCCACHE_VERSION}-x86_64-unknown-linux-musl/sccache"
+install -m 0755 -o root -g root /tmp/sccache-unpack/sccache /usr/local/bin/sccache
+rm -rf /tmp/sccache.tar.gz /tmp/sccache-unpack
 
 # --- the GitHub Actions runner --------------------------------------------------------------------------------
 curl -fsSL "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-linux-x64-${RUNNER_VERSION}.tar.gz" \
@@ -74,16 +86,60 @@ rm -rf "$FILES"
 
 # --- prove the image can do the job before it is an image -------------------------------------------------------
 SMOKE=$(as_runner mktemp -d)
+as_runner_sccache() { as_runner env SCCACHE_DIR="$SMOKE/sccache" "$@"; }
 cat > "$SMOKE/main.cpp" <<'EOF'
 #include <format>
 #include <iostream>
 int main() { std::cout << std::format("{}\n", 42); }
 EOF
-as_runner g++-13 -std=c++23 -O2 -flto=auto -fuse-ld=mold -o "$SMOKE/main" "$SMOKE/main.cpp"
+LTO_FLAGS=(
+  -std=c++23 -O3 -march=x86-64-v3 -funroll-loops -mbmi2 -fno-plt
+  "-ffile-prefix-map=$SMOKE/=" "-fmacro-prefix-map=$SMOKE/="
+  -fdiagnostics-color -flto=auto -fno-fat-lto-objects
+  -MD -MT main.o -MF "$SMOKE/main.d" -c
+)
+as_runner_sccache sccache g++-13 "${LTO_FLAGS[@]}" -o "$SMOKE/main.o" "$SMOKE/main.cpp"
+rm -f "$SMOKE/main.o" "$SMOKE/main.d"
+as_runner_sccache sccache g++-13 "${LTO_FLAGS[@]}" -o "$SMOKE/main.o" "$SMOKE/main.cpp"
+test -s "$SMOKE/main.d"
+as_runner_sccache sccache --show-stats --stats-format json | jq -e '
+  .stats.requests_not_cacheable == 0 and
+  .stats.non_cacheable_compilations == 0 and
+  .stats.cache_hits.counts["C/C++"] == 1
+' >/dev/null
+as_runner g++-13 -flto=auto -o "$SMOKE/main" "$SMOKE/main.o"
 test "$(as_runner "$SMOKE/main")" = 42
+as_runner_sccache env SCCACHE_RECACHE=1 sccache g++-13 "${LTO_FLAGS[@]}" -o "$SMOKE/main.o" "$SMOKE/main.cpp"
+as_runner_sccache sccache --show-stats --stats-format json | jq -e '
+  .stats.cache_hits.counts["C/C++"] == 1 and
+  .stats.forced_recaches >= 1
+' >/dev/null
+as_runner g++-13 -std=c++23 -O2 -fuse-ld=mold -o "$SMOKE/main_mold" "$SMOKE/main.cpp"
+test "$(as_runner "$SMOKE/main_mold")" = 42
+
+mkdir -p "$SMOKE/rust/src"
+cat > "$SMOKE/rust/Cargo.toml" <<'EOF'
+[package]
+name = "smoke"
+version = "0.1.0"
+edition = "2021"
+EOF
+cat > "$SMOKE/rust/src/lib.rs" <<'EOF'
+pub fn answer() -> u32 { 42 }
+EOF
+chown -R runner:runner "$SMOKE/rust"
+as_runner_sccache env CARGO_INCREMENTAL=0 RUSTC_WRAPPER=sccache cargo build --lib --manifest-path "$SMOKE/rust/Cargo.toml"
+as_runner cargo clean --manifest-path "$SMOKE/rust/Cargo.toml"
+as_runner_sccache env CARGO_INCREMENTAL=0 RUSTC_WRAPPER=sccache cargo build --lib --manifest-path "$SMOKE/rust/Cargo.toml"
+as_runner_sccache sccache --show-stats --stats-format json | jq -e '.stats.cache_hits.counts["Rust"] >= 1' >/dev/null
+as_runner_sccache env CARGO_INCREMENTAL=0 RUSTC_WRAPPER=sccache cargo clippy --all-targets --manifest-path "$SMOKE/rust/Cargo.toml" -- -D warnings
+as_runner_sccache sccache --stop-server
+test ! -e /home/runner/.cache/sccache
+
 as_runner cargo --version
 as_runner cargo fmt --version
 as_runner cargo clippy --version
+as_runner sccache --version
 as_runner cmake --version | head -1
 as_runner ninja --version
 # The test sandbox's own probe (magus2 test/support/shm_sandbox.sh), as the job's user.
@@ -93,14 +149,7 @@ test "$(cat /proc/sys/vm/mmap_rnd_bits)" = 28
 as_runner sudo -n /usr/sbin/sysctl -w vm.mmap_rnd_bits=28 >/dev/null
 if as_runner sudo -n true 2>/dev/null; then echo "runner has general sudo" >&2; exit 1; fi
 as_runner /opt/actions-runner/config.sh --version
-# The boot path's own pieces: the units parse, and the rule that closes the metadata service to the job's
-# user can be installed on this kernel (an image where it cannot would boot runners that power straight off).
 systemd-analyze verify /etc/systemd/system/ci-runner.service /etc/systemd/system/ci-runner-deadline.timer
-iptables -I OUTPUT -d 169.254.169.254 -m owner --uid-owner runner -j REJECT
-if as_runner curl -s -m 3 -o /dev/null http://169.254.169.254/latest/meta-data/; then
-  echo "the job's user can still reach the metadata service" >&2; exit 1
-fi
-iptables -D OUTPUT -d 169.254.169.254 -m owner --uid-owner runner -j REJECT
 rm -rf "$SMOKE"
 
 cat > /etc/ci-ami.json <<EOF
@@ -112,6 +161,8 @@ cat > /etc/ci-ami.json <<EOF
   "source_ami_name": "${CI_AMI_SOURCE_NAME}",
   "actions_runner": "${RUNNER_VERSION}",
   "actions_runner_sha256": "${RUNNER_SHA256}",
+  "sccache": "${SCCACHE_VERSION}",
+  "sccache_sha256": "${SCCACHE_SHA256}",
   "rustup_init_sha256": "${RUSTUP_INIT_SHA256}",
   "rustc": "$(as_runner rustc --version)",
   "gcc": "$(dpkg-query -W -f='${Version}' gcc-13)",

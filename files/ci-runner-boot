@@ -4,7 +4,8 @@
 #
 # The instance's user data is one line: the just-in-time runner config GitHub issued for this instance
 # (magus2 scripts/ci/cloud_runner.py). It registers a runner that takes exactly one job and is then removed by
-# GitHub. Nothing else is read from outside, and the instance has no IAM role.
+# GitHub. IMDSv2 stays reachable by `runner` so sccache can fetch temporary credentials for the single-bucket
+# S3 cache role attached to the launch template.
 set -euo pipefail
 
 IMDS=http://169.254.169.254
@@ -19,10 +20,6 @@ if [[ ! "$jitconfig" =~ ^[A-Za-z0-9+/=]{64,}$ ]]; then
   echo "ci-runner-boot: user data is not a just-in-time runner config; powering off" >&2
   exit 1
 fi
-
-# From here the job's user cannot read the metadata service: it holds nothing but that config, and the job has
-# no use for it. Root keeps access. A failure to install the rule stops the boot.
-iptables -I OUTPUT -d 169.254.169.254 -m owner --uid-owner runner -j REJECT
 
 # Jobs have run for a long time before now only if something is wrong: the deadline timer is the second stop.
 exec runuser -u runner -- env -i \

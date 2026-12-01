@@ -24,6 +24,10 @@ variable "version" {
   type = string
 }
 
+variable "actions_runner" {
+  type = string
+}
+
 locals {
   # iac's launch role may start only an image of ours that carries this image_family tag
   # (iac tf/environments/main-apne1/base/ci-runners.tf), and magus2's scripts/ci/cloud_runner.py
@@ -35,12 +39,13 @@ locals {
 
   # On the image and on its snapshot: the launch role's policy checks image_family on both.
   image_tags = {
-    Name          = local.ami_name
-    image_family  = local.image_family
-    image_os      = "ubuntu-24.04"
-    image_version = var.version
-    managed_by    = "packer"
-    repo          = "ci-ami"
+    Name           = local.ami_name
+    image_family   = local.image_family
+    image_os       = "ubuntu-24.04"
+    image_version  = var.version
+    actions_runner = var.actions_runner
+    managed_by     = "packer"
+    repo           = "ci-ami"
   }
 }
 
