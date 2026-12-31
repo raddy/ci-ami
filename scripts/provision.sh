@@ -12,6 +12,16 @@ RUNNER_VERSION=2.338.2
 RUNNER_SHA256=baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40
 SCCACHE_VERSION=0.20.1
 SCCACHE_SHA256=c9f6c5a3ae84d9da0956b28c357a365827bda33f3383647fc0b67484c74a5ea9
+GCC16_VERSION=16.2.0
+GCC16_SHA512=c51c30ca7422d0cbecf504b2e0f33c3aca31e0f90a76b65217f465163fa6fa17b3f5de39e145c47e5bab90ac0ce7fff3b03c8d553ae36e01faaea5a50f8648d1
+GMP_VERSION=6.3.0
+GMP_SHA256=ac28211a7cfb609bae2e2c8d6058d66c8fe96434f740cf6fe2e47b000d1c20cb
+MPFR_VERSION=4.2.2
+MPFR_SHA256=9ad62c7dc910303cd384ff8f1f4767a655124980bb6d8650fe62c815a231bb7b
+MPC_VERSION=1.3.1
+MPC_SHA256=ab642492f5cf882b74aa0cb730cd410a81edcdbec895183ce930e706c1c759b8
+ISL_VERSION=0.24
+ISL_SHA256=fcf78dd9656c10eb8cf9fbd5f59a0b6b01386205fe1934b3b287a0a1898145c0
 RUST_TOOLCHAIN=stable # ci.yml uses dtolnay/rust-toolchain@stable; that step updates this at job time if stale
 
 FILES=/tmp/ci-ami-files
@@ -24,9 +34,9 @@ as_runner() { runuser -u runner -- env HOME=/home/runner PATH=/home/runner/.carg
 cloud-init status --wait >/dev/null || true
 "${APT[@]}" update
 "${APT[@]}" install --no-install-recommends \
-  build-essential gcc-13 g++-13 cmake ninja-build mold pkg-config \
+  build-essential gcc-13 g++-13 flex bison cmake ninja-build mold pkg-config \
   libzstd-dev zlib1g-dev libssl-dev libwayland-dev libxkbcommon-dev libasound2-dev libudev-dev libfontconfig1-dev \
-  git curl ca-certificates jq zstd unzip xz-utils ripgrep python3 python3-yaml \
+  git curl ca-certificates jq zstd unzip xz-utils bzip2 ripgrep python3 python3-yaml \
   iproute2 util-linux sudo
 
 # --- the job's user: no sudo beyond the one sysctl, no login ---------------------------------------------------
@@ -41,6 +51,52 @@ chmod 0755 /tmp/rustup-init
 as_runner /tmp/rustup-init -y --no-modify-path --profile minimal \
   --default-toolchain "$RUST_TOOLCHAIN" --component rustfmt --component clippy
 rm -f /tmp/rustup-init
+
+# --- GCC 16 (/opt/gcc-16, symlinked to /usr/local/bin/{gcc-16,g++-16}) ----------------------------------------
+# Build in tmpfs so the 4-stage PGO+LTO bootstrap never bloats the 24 GB root EBS volume.
+mkdir -p /tmp/gcc16-src
+mount -t tmpfs -o size=40G tmpfs /tmp/gcc16-src
+trap 'if mountpoint -q /tmp/gcc16-src; then umount /tmp/gcc16-src && rmdir /tmp/gcc16-src; fi' EXIT
+curl -4 -fsSL "https://gcc.gnu.org/pub/gcc/releases/gcc-${GCC16_VERSION}/gcc-${GCC16_VERSION}.tar.xz" -o "/tmp/gcc16-src/gcc-${GCC16_VERSION}.tar.xz"
+curl -4 -fsSL "https://gcc.gnu.org/pub/gcc/infrastructure/gmp-${GMP_VERSION}.tar.bz2" -o "/tmp/gcc16-src/gmp-${GMP_VERSION}.tar.bz2"
+curl -4 -fsSL "https://gcc.gnu.org/pub/gcc/infrastructure/mpfr-${MPFR_VERSION}.tar.bz2" -o "/tmp/gcc16-src/mpfr-${MPFR_VERSION}.tar.bz2"
+curl -4 -fsSL "https://gcc.gnu.org/pub/gcc/infrastructure/mpc-${MPC_VERSION}.tar.gz" -o "/tmp/gcc16-src/mpc-${MPC_VERSION}.tar.gz"
+curl -4 -fsSL "https://gcc.gnu.org/pub/gcc/infrastructure/isl-${ISL_VERSION}.tar.bz2" -o "/tmp/gcc16-src/isl-${ISL_VERSION}.tar.bz2"
+echo "${GCC16_SHA512}  /tmp/gcc16-src/gcc-${GCC16_VERSION}.tar.xz" | sha512sum -c -
+sha256sum -c - <<EOF
+${GMP_SHA256}  /tmp/gcc16-src/gmp-${GMP_VERSION}.tar.bz2
+${MPFR_SHA256}  /tmp/gcc16-src/mpfr-${MPFR_VERSION}.tar.bz2
+${MPC_SHA256}  /tmp/gcc16-src/mpc-${MPC_VERSION}.tar.gz
+${ISL_SHA256}  /tmp/gcc16-src/isl-${ISL_VERSION}.tar.bz2
+EOF
+tar -xf "/tmp/gcc16-src/gcc-${GCC16_VERSION}.tar.xz" -C /tmp/gcc16-src
+tar -xf "/tmp/gcc16-src/gmp-${GMP_VERSION}.tar.bz2" -C "/tmp/gcc16-src/gcc-${GCC16_VERSION}"
+tar -xf "/tmp/gcc16-src/mpfr-${MPFR_VERSION}.tar.bz2" -C "/tmp/gcc16-src/gcc-${GCC16_VERSION}"
+tar -xf "/tmp/gcc16-src/mpc-${MPC_VERSION}.tar.gz" -C "/tmp/gcc16-src/gcc-${GCC16_VERSION}"
+tar -xf "/tmp/gcc16-src/isl-${ISL_VERSION}.tar.bz2" -C "/tmp/gcc16-src/gcc-${GCC16_VERSION}"
+ln -sfn "gmp-${GMP_VERSION}" "/tmp/gcc16-src/gcc-${GCC16_VERSION}/gmp"
+ln -sfn "mpfr-${MPFR_VERSION}" "/tmp/gcc16-src/gcc-${GCC16_VERSION}/mpfr"
+ln -sfn "mpc-${MPC_VERSION}" "/tmp/gcc16-src/gcc-${GCC16_VERSION}/mpc"
+ln -sfn "isl-${ISL_VERSION}" "/tmp/gcc16-src/gcc-${GCC16_VERSION}/isl"
+mkdir -p /tmp/gcc16-src/build /tmp/gcc16-src/tmp
+(
+  cd /tmp/gcc16-src/build
+  export TMPDIR=/tmp/gcc16-src/tmp
+  CC=gcc-13 CXX=g++-13 "/tmp/gcc16-src/gcc-${GCC16_VERSION}/configure" \
+    --prefix=/opt/gcc-16 \
+    --enable-languages=c,c++ \
+    --disable-multilib \
+    --enable-checking=release \
+    --disable-nls \
+    --with-build-config=bootstrap-lto
+  make -j "$(nproc)" BOOT_CFLAGS="-O2 -march=x86-64-v3" profiledbootstrap
+  make -j "$(nproc)" install-strip
+)
+ln -sfn /opt/gcc-16/bin/gcc /usr/local/bin/gcc-16
+ln -sfn /opt/gcc-16/bin/g++ /usr/local/bin/g++-16
+umount /tmp/gcc16-src
+rm -rf /tmp/gcc16-src
+trap - EXIT
 
 # --- sccache --------------------------------------------------------------------------------------------------
 curl -fsSL "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/sccache-v${SCCACHE_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
@@ -117,6 +173,25 @@ as_runner_sccache sccache --show-stats --stats-format json | jq -e '
 as_runner g++-13 -std=c++23 -O2 -fuse-ld=mold -o "$SMOKE/main_mold" "$SMOKE/main.cpp"
 test "$(as_runner "$SMOKE/main_mold")" = 42
 
+# GCC 16 smoke: sccache LTO hit, static libstdc++/libgcc (no libstdc++.so.6), and mold link.
+as_runner_sccache sccache g++-16 "${LTO_FLAGS[@]}" -o "$SMOKE/main16.o" "$SMOKE/main.cpp"
+rm -f "$SMOKE/main16.o" "$SMOKE/main.d"
+as_runner_sccache sccache g++-16 "${LTO_FLAGS[@]}" -o "$SMOKE/main16.o" "$SMOKE/main.cpp"
+test -s "$SMOKE/main.d"
+as_runner_sccache sccache --show-stats --stats-format json | jq -e '
+  .stats.requests_not_cacheable == 0 and
+  .stats.non_cacheable_compilations == 0 and
+  .stats.cache_hits.counts["C/C++"] == 2
+' >/dev/null
+as_runner g++-16 -flto=auto -static-libstdc++ -static-libgcc -o "$SMOKE/main16" "$SMOKE/main16.o"
+test "$(as_runner "$SMOKE/main16")" = 42
+if ldd "$SMOKE/main16" | grep -q 'libstdc++\.so'; then
+  echo "main16 unexpectedly depends on libstdc++.so" >&2
+  exit 1
+fi
+as_runner g++-16 -std=c++23 -O2 -fuse-ld=mold -static-libstdc++ -static-libgcc -o "$SMOKE/main16_mold" "$SMOKE/main.cpp"
+test "$(as_runner "$SMOKE/main16_mold")" = 42
+
 mkdir -p "$SMOKE/rust/src"
 cat > "$SMOKE/rust/Cargo.toml" <<'EOF'
 [package]
@@ -166,6 +241,9 @@ cat > /etc/ci-ami.json <<EOF
   "rustup_init_sha256": "${RUSTUP_INIT_SHA256}",
   "rustc": "$(as_runner rustc --version)",
   "gcc": "$(dpkg-query -W -f='${Version}' gcc-13)",
+  "gcc16": "$(/usr/local/bin/gcc-16 --version | head -1)",
+  "gcc16_sha512": "${GCC16_SHA512}",
+  "gcc16_build_config": "profiledbootstrap+bootstrap-lto+x86-64-v3",
   "cmake": "$(dpkg-query -W -f='${Version}' cmake)",
   "ninja": "$(dpkg-query -W -f='${Version}' ninja-build)",
   "mold": "$(dpkg-query -W -f='${Version}' mold)",

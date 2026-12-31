@@ -33,7 +33,7 @@ locals {
   # (iac tf/environments/main-apne1/base/ci-runners.tf), and magus2's scripts/ci/cloud_runner.py
   # picks the newest one: a rebuild rolls out with no other change.
   image_family  = "ci-runner-x86_64"
-  instance_type = "c7i.2xlarge" # the Rust toolchain install and the smoke build want cores
+  instance_type = "c8a.16xlarge" # 64 Zen 5 cores + 128 GB RAM for tmpfs PGO+LTO GCC 16 profiledbootstrap (~22m)
   ami_name      = "${local.image_family}-${var.version}"
   ubuntu_owner  = "099720109477"
 
@@ -79,7 +79,7 @@ source "amazon-ebs" "runner" {
 
   launch_block_device_mappings {
     device_name           = "/dev/sda1"
-    volume_size           = 16
+    volume_size           = 24
     volume_type           = "gp3"
     delete_on_termination = true
   }
